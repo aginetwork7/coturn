@@ -2044,6 +2044,22 @@ static int handle_turn_refresh(turn_turnserver *server, ts_ur_super_session *ss,
 
             } else if (!(*err_code)) {
 
+              /* RFC 8016: a mobility resume must come from the same user that
+               * created the allocation. OAuth tokens carry no subject, so the
+               * bound secret is the original session mac_key. */
+              if (orig_ss->oauth) {
+                const size_t key_len = turn_session_hmackey_size(server, orig_ss);
+                if (!ss->oauth || !ss->hmackey_set || !orig_ss->hmackey_set ||
+                    key_len != turn_session_hmackey_size(server, ss) ||
+                    CRYPTO_memcmp(ss->hmackey, orig_ss->hmackey, key_len) != 0) {
+                  *err_code = 441;
+                  *reason = (const uint8_t *)"Wrong credentials";
+                }
+              }
+            }
+
+            if (!postpone_reply && !(*err_code)) {
+
               // Session transfer:
 
               if (to_delete) {

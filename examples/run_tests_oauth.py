@@ -291,21 +291,20 @@ def test_mobility_quota_rotation(bindir, repo):
                                         [(0x0019, UDP_RELAY)], kid=KID2, mac_key=MAC_KEY2)
                 expect(0, code, "OAuth Allocate under key id B")
 
-                # Resume the allocation from a fresh 5-tuple with B's token. The
-                # server adopts the allocation's nonce and key before verifying
-                # the request, so it has to present the allocation's nonce.
+                # Resume the allocation from a fresh 5-tuple with the owner's
+                # token. The server adopts the allocation's nonce and key before
+                # verifying the request, so it has to present the allocation's nonce.
                 resume_sock, _, _ = challenge(("127.0.0.1", port), method=0x0004,
                                               extra=[(MOBILITY_TICKET, ticket)])
                 sockets.append(resume_sock)
-                code, _ = authenticated(resume_sock, 0x0004, realm, nonce, token_b,
-                                        [(MOBILITY_TICKET, ticket), (LIFETIME, struct.pack("!I", 600))],
-                                        kid=KID2, mac_key=MAC_KEY2)
-                expect(0, code, "mobility resume with a rotated key id")
+                code, _ = authenticated(resume_sock, 0x0004, realm, nonce, token_a,
+                                        [(MOBILITY_TICKET, ticket), (LIFETIME, struct.pack("!I", 600))])
+                expect(0, code, "mobility resume with the original OAuth token")
 
                 # The first packet on the new path promotes the allocation onto
                 # it; a non-promoted pending session cannot answer a plain Refresh.
-                code, _ = authenticated(resume_sock, 0x0004, realm, nonce, token_b,
-                                        [(LIFETIME, struct.pack("!I", 600))], kid=KID2, mac_key=MAC_KEY2)
+                code, _ = authenticated(resume_sock, 0x0004, realm, nonce, token_a,
+                                        [(LIFETIME, struct.pack("!I", 600))])
                 expect(0, code, "Refresh after the mobility handoff")
 
                 # The allocation was charged under A and must stay charged there.
@@ -315,6 +314,96 @@ def test_mobility_quota_rotation(bindir, repo):
                                         [(0x0019, UDP_RELAY)])
                 expect(486, code, "second OAuth Allocate under key id A after the handoff")
                 print("OAuth mobility user-quota regression checks passed")
+            except Exception:
+                log.flush()
+                output = log_path.read_text()
+                print(output[:2000] + output[-2000:])
+                raise
+            finally:
+                for sock in sockets:
+                    sock.close()
+                server.terminate()
+                try:
+                    server.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait()
+
+
+def test_mobility_oauth_owner_binding(bindir, repo):
+    """A MOBILITY-TICKET Refresh must prove the original OAuth token.
+
+    RFC 8016 requires the resume to come from the same user that created the
+    allocation. OAuth tokens carry no subject, so the bound secret is the
+    allocation's mac_key. A different valid token in the same realm must fail.
+    """
+    with tempfile.TemporaryDirectory(prefix="coturn-oauth-mobility-owner-") as tmp:
+        tmp = Path(tmp)
+        db = tmp / "turn.db"
+        with sqlite3.connect(db) as conn:
+            conn.executescript((repo / "turndb/schema.sql").read_text())
+            conn.execute("INSERT INTO oauth_key VALUES (?, ?, 1, 4000000000, 'A256GCM', ?)",
+                         (KID.decode(), base64.b64encode(AS_RS_KEY).decode(), SERVER_NAME))
+            conn.execute("INSERT INTO oauth_key VALUES (?, ?, 1, 4000000000, 'A256GCM', ?)",
+                         (KID2.decode(), base64.b64encode(AS_RS_KEY2).decode(), SERVER_NAME))
+
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        command = [str(bindir / "turnserver"), "--oauth", "--lt-cred-mech", "--mobility",
+                   f"--server-name={SERVER_NAME}", f"--realm={SERVER_NAME}", f"--db={db}",
+                   "--listening-ip=127.0.0.1", "--relay-ip=127.0.0.1", f"--listening-port={port}",
+                   "--relay-threads=1",
+                   "--no-tls", "--cli=false", "--stateless-nonce=false", "--log-file=stdout", "-f", "-v"]
+        log_path = tmp / "turnserver.log"
+        with log_path.open("w+") as log:
+            server = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
+            sockets = []
+            try:
+                token_a = token(bindir / "turnutils_oauth", AS_RS_KEY, 300)
+                token_a2 = token(bindir / "turnutils_oauth", AS_RS_KEY, 300, mac_key=MAC_KEY2)
+                token_b = token(bindir / "turnutils_oauth", AS_RS_KEY2, 300, kid=KID2, mac_key=MAC_KEY2)
+
+                def allocate_mobile():
+                    sock, realm, nonce = challenge(("127.0.0.1", port))
+                    sockets.append(sock)
+                    code, attrs = authenticated(sock, 0x0003, realm, nonce, token_a,
+                                                [(0x0019, UDP_RELAY), (MOBILITY_TICKET, b"")])
+                    expect(0, code, "mobility OAuth Allocate")
+                    ticket = attrs.get(MOBILITY_TICKET)
+                    if not ticket:
+                        raise AssertionError("no MOBILITY-TICKET on the mobility Allocate")
+                    return sock, realm, nonce, ticket
+
+                def resume_with(realm, nonce, ticket, access_token, kid, mac_key):
+                    resume_sock, _, _ = challenge(("127.0.0.1", port), method=0x0004,
+                                                  extra=[(MOBILITY_TICKET, ticket)])
+                    sockets.append(resume_sock)
+                    return authenticated(resume_sock, 0x0004, realm, nonce, access_token,
+                                         [(MOBILITY_TICKET, ticket), (LIFETIME, struct.pack("!I", 600))],
+                                         kid=kid, mac_key=mac_key)
+
+                owner, realm, nonce, ticket = allocate_mobile()
+                code, attrs = resume_with(realm, nonce, ticket, token_a, KID, MAC_KEY)
+                expect(0, code, "same-token mobility resume")
+                if MOBILITY_TICKET not in attrs:
+                    raise AssertionError("same-token resume did not rotate the ticket")
+
+                victim, realm, nonce, ticket = allocate_mobile()
+                code, _ = resume_with(realm, nonce, ticket, token_a2, KID, MAC_KEY2)
+                expect(441, code, "same-kid different-token mobility resume")
+                code, _ = authenticated(victim, 0x0004, realm, nonce, token_a,
+                                        [(LIFETIME, struct.pack("!I", 600))])
+                expect(0, code, "owner Refresh after rejected same-kid resume")
+
+                victim, realm, nonce, ticket = allocate_mobile()
+                code, _ = resume_with(realm, nonce, ticket, token_b, KID2, MAC_KEY2)
+                expect(441, code, "same-realm different-kid mobility resume")
+                code, _ = authenticated(victim, 0x0004, realm, nonce, token_a,
+                                        [(LIFETIME, struct.pack("!I", 600))])
+                expect(0, code, "owner Refresh after rejected same-realm resume")
+
+                print("OAuth mobility owner-binding checks passed")
             except Exception:
                 log.flush()
                 output = log_path.read_text()
@@ -341,6 +430,7 @@ def main():
         test_user_quota(args.bindir, repo)
         test_user_quota(args.bindir, repo, cross_realm=True)
         test_mobility_quota_rotation(args.bindir, repo)
+        test_mobility_oauth_owner_binding(args.bindir, repo)
         return
     with tempfile.TemporaryDirectory(prefix="coturn-oauth-") as tmp:
         tmp = Path(tmp)
@@ -448,6 +538,7 @@ def main():
     test_user_quota(args.bindir, repo)
     test_user_quota(args.bindir, repo, cross_realm=True)
     test_mobility_quota_rotation(args.bindir, repo)
+    test_mobility_oauth_owner_binding(args.bindir, repo)
 
 
 if __name__ == "__main__":

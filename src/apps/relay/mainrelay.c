@@ -270,6 +270,10 @@ turn_params_t turn_params = {
     false /* oauth_legacy_mac_key */
 };
 
+/* Optional second certificate chain and key (--extra-cert / --extra-pkey). */
+static char extra_cert_file[1025] = "";
+static char extra_pkey_file[1025] = "";
+
 //////////////// OpenSSL Init //////////////////////
 
 static void openssl_setup(void);
@@ -1232,6 +1236,11 @@ static char Usage[] =
     "						then this parameter is not needed.\n"
     " --pkey-pwd		<password>		If the private key file is encrypted, then this password to be "
     "used.\n"
+    " --extra-cert		<filename>		Optional second certificate chain file, PEM format, of a different\n"
+    "						key type than --cert (e.g. ML-DSA next to RSA/ECDSA). Classical\n"
+    "						signature algorithms are preferred, so only clients that offer\n"
+    "						nothing but the extra key's algorithm get this certificate.\n"
+    " --extra-pkey		<filename>		Private key file for --extra-cert, PEM format.\n"
     " --cipher-list		<cipher-string>		Allowed OpenSSL cipher list for TLS/DTLS connections.\n"
     "						Default value is \"DEFAULT\" for TLS/DTLS versions up to "
     "TLSv1.2/DTLSv1.2,\n"
@@ -1589,6 +1598,8 @@ enum EXTRA_OPTS {
   RPK_ENABLED_OPT,
   PKEY_FILE_OPT,
   PKEY_PWD_OPT,
+  EXTRA_CERT_FILE_OPT,
+  EXTRA_PKEY_FILE_OPT,
   MIN_PORT_OPT,
   MAX_PORT_OPT,
   SOCK_BUF_SIZE_OPT,
@@ -1790,6 +1801,8 @@ static const struct myoption long_options[] = {
     {"raw-public-keys", optional_argument, NULL, RPK_ENABLED_OPT},
     {"pkey", required_argument, NULL, PKEY_FILE_OPT},
     {"pkey-pwd", required_argument, NULL, PKEY_PWD_OPT},
+    {"extra-cert", required_argument, NULL, EXTRA_CERT_FILE_OPT},
+    {"extra-pkey", required_argument, NULL, EXTRA_PKEY_FILE_OPT},
     {"log-file", required_argument, NULL, 'l'},
     {"no-stdout-log", optional_argument, NULL, NO_STDOUT_LOG_OPT},
     {"syslog", optional_argument, NULL, SYSLOG_OPT},
@@ -2645,6 +2658,12 @@ static void set_option(int c, char *value) {
     break;
   case PKEY_PWD_OPT:
     STRCPY(turn_params.tls_password, value);
+    break;
+  case EXTRA_CERT_FILE_OPT:
+    STRCPY(extra_cert_file, value);
+    break;
+  case EXTRA_PKEY_FILE_OPT:
+    STRCPY(extra_pkey_file, value);
     break;
   case ALTERNATE_SERVER_OPT:
     add_alternate_server(value);
@@ -4048,6 +4067,12 @@ static void adjust_key_file_names(void) {
   }
   adjust_key_file_name(turn_params.cert_file, "certificate", 1);
   adjust_key_file_name(turn_params.pkey_file, "private key", 1);
+  if (extra_cert_file[0]) {
+    adjust_key_file_name(extra_cert_file, "extra certificate", 0);
+  }
+  if (extra_pkey_file[0]) {
+    adjust_key_file_name(extra_pkey_file, "extra private key", 0);
+  }
   if (turn_params.dh_file[0]) {
     adjust_key_file_name(turn_params.dh_file, "DH key", 0);
   }
@@ -4197,6 +4222,94 @@ static int pem_password_func(char *buf, int size, int rwflag, void *password) {
   strncpy(buf, (char *)(password), size);
   buf[size - 1] = 0;
   return (strlen(buf));
+}
+
+/*
+ * Load the optional second certificate (--extra-cert / --extra-pkey) into ctx.
+ * OpenSSL keeps one certificate per key type in an SSL_CTX (ML-DSA gets a
+ * provider-defined slot), and picks one per handshake from the shared
+ * signature_algorithms. The extra key must be of a different type than the
+ * primary one, otherwise it would silently replace the primary certificate.
+ * Any failure is logged and leaves the primary certificate serving as before.
+ *
+ * coturn sets SSL_OP_CIPHER_SERVER_PREFERENCE, so the server's own sigalgs
+ * order decides. Browsers and mobile WebRTC stacks (BoringSSL) offer ML-DSA
+ * first but do not trust a private CA, so classical algorithms are put first:
+ * every client that offers a classical algorithm gets the primary (public)
+ * certificate, and only clients that offer ML-DSA alone get the extra one.
+ */
+#define EXTRA_CERT_SERVER_SIGALGS                                                                                      \
+  "ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:ed25519:ed448:"                                \
+  "rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:rsa_pss_pss_sha256:rsa_pss_pss_sha384:"                 \
+  "rsa_pss_pss_sha512:rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512:mldsa87:mldsa65:mldsa44"
+
+static void load_extra_certificate(SSL_CTX *ctx, const char *protocol) {
+  if (!extra_cert_file[0] && !extra_pkey_file[0]) {
+    return;
+  }
+  if (!extra_cert_file[0] || !extra_pkey_file[0]) {
+    TURN_LOG_FUNC(TURN_LOG_LEVEL_ERROR, "%s: extra-cert and extra-pkey must be set together; extra certificate ignored\n",
+                  protocol);
+    return;
+  }
+
+  EVP_PKEY *primary = SSL_CTX_get0_privatekey(ctx);
+  EVP_PKEY *extra = NULL;
+  FILE *f = fopen(extra_pkey_file, "r");
+  if (!f) {
+    TURN_LOG_FUNC(TURN_LOG_LEVEL_ERROR, "%s: cannot open extra private key file %s: %s; extra certificate ignored\n",
+                  protocol, extra_pkey_file, strerror(errno));
+    return;
+  }
+  extra = PEM_read_PrivateKey(f, NULL, pem_password_func, turn_params.tls_password);
+  fclose(f);
+  if (!extra) {
+    TURN_LOG_FUNC(TURN_LOG_LEVEL_ERROR, "%s: cannot read extra private key %s; extra certificate ignored\n", protocol,
+                  extra_pkey_file);
+    return;
+  }
+
+  const char *extra_type = EVP_PKEY_get0_type_name(extra);
+  if (primary && extra_type && EVP_PKEY_is_a(primary, extra_type)) {
+    TURN_LOG_FUNC(TURN_LOG_LEVEL_ERROR,
+                  "%s: extra private key %s has the same key type (%s) as the primary one; extra certificate ignored\n",
+                  protocol, extra_pkey_file, extra_type ? extra_type : "?");
+    EVP_PKEY_free(extra);
+    return;
+  }
+
+  /* Must succeed before the extra certificate is added: with OpenSSL's default
+   * order ML-DSA would win for browsers and the app. */
+  if (SSL_CTX_set1_sigalgs_list(ctx, EXTRA_CERT_SERVER_SIGALGS) != 1) {
+    TURN_LOG_FUNC(TURN_LOG_LEVEL_ERROR, "%s: cannot set server signature algorithm order; extra certificate ignored\n",
+                  protocol);
+    EVP_PKEY_free(extra);
+    return;
+  }
+
+  if (SSL_CTX_use_certificate_chain_file(ctx, extra_cert_file) != 1) {
+    TURN_LOG_FUNC(TURN_LOG_LEVEL_ERROR, "%s: cannot load extra certificate chain %s; extra certificate ignored\n",
+                  protocol, extra_cert_file);
+    EVP_PKEY_free(extra);
+    return;
+  }
+  if (SSL_CTX_use_PrivateKey(ctx, extra) != 1 || SSL_CTX_check_private_key(ctx) != 1) {
+    /* The certificate slot now has no matching key, so OpenSSL will not pick it. */
+    TURN_LOG_FUNC(TURN_LOG_LEVEL_ERROR,
+                  "%s: extra private key %s does not match extra certificate %s; extra certificate not used\n",
+                  protocol, extra_pkey_file, extra_cert_file);
+    EVP_PKEY_free(extra);
+    return;
+  }
+
+  X509 *x = SSL_CTX_get0_certificate(ctx);
+  char subject[256] = "?";
+  if (x) {
+    X509_NAME_oneline(X509_get_subject_name(x), subject, sizeof(subject));
+  }
+  TURN_LOG_FUNC(TURN_LOG_LEVEL_INFO, "%s: extra certificate loaded: %s, key type %s, file %s; classical signature algorithms preferred\n", protocol, subject,
+                extra_type ? extra_type : "?", extra_cert_file);
+  EVP_PKEY_free(extra);
 }
 
 static int ServerALPNCallback(SSL *ssl, const unsigned char **out, unsigned char *outlen, const unsigned char *in,
@@ -4432,6 +4545,8 @@ static void set_ctx(SSL_CTX **out, const char *protocol, const SSL_METHOD *metho
 
     SSL_CTX_set_options(ctx, op);
   }
+
+  load_extra_certificate(ctx, protocol);
 
   if (*out == NULL) {
     // Always initialize, even if issues were encountered

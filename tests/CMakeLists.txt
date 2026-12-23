@@ -29,6 +29,10 @@ coturn_add_test(test_log_min_level)
 coturn_add_test(test_ratelimit ../src/server/ns_turn_ratelimit.c)
 target_include_directories(test_ratelimit PRIVATE ../src/server ../src)
 
+# Allocation metering core: RTP CSRC camera marks, SSRC attribution and the log line format.
+coturn_add_test(test_metering ../src/server/turn_metering.c)
+target_include_directories(test_metering PRIVATE ../src/server ../src ../src/apps/common)
+
 # DTLS half-open global + per-source caps. The accounting module is
 # self-contained, so compile it into the test binary.
 coturn_add_test(test_dtls_half_open ../src/apps/relay/turn_dtls_half_open.c)
@@ -126,7 +130,8 @@ coturn_add_test(test_turn_server_send
     ../src/server/ns_turn_allocation.c
     ../src/server/ns_turn_maps.c
     ../src/server/ns_turn_maps_rtcp.c
-    ../src/server/ns_turn_ratelimit.c)
+    ../src/server/ns_turn_ratelimit.c
+    ../src/server/turn_metering.c)
 target_include_directories(test_turn_server_send PRIVATE
     ../src/server
     ../src/apps/common

@@ -40,6 +40,7 @@ set(SOURCE_FILES
     ns_turn_maps.c
     ns_turn_ratelimit.c
     ns_turn_server.c
+    turn_metering.c
     )
 
 set(HEADER_FILES
@@ -51,6 +52,7 @@ set(HEADER_FILES
     ns_turn_ratelimit.h
     ns_turn_server.h
     ns_turn_session.h
+    turn_metering.h
     )
 
 add_library(${PROJECT_NAME} STATIC ${SOURCE_FILES} ${HEADER_FILES})

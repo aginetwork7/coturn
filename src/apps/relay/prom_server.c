@@ -86,6 +86,9 @@ prom_counter_t *turn_total_traffic_peer_sentb;
 
 prom_gauge_t *turn_total_allocations;
 
+prom_counter_t *turn_metering_bytes_metric;
+prom_counter_t *turn_metering_excluded_bytes_metric;
+
 prom_counter_t *turn_udp_recvmmsg_calls;
 prom_counter_t *turn_udp_recvmmsg_packets;
 prom_counter_t *turn_udp_sendmmsg_flushes;
@@ -280,6 +283,18 @@ void start_prometheus_server(void) {
   turn_total_traffic_peer_sentb = prom_collector_registry_must_register_metric(
       prom_counter_new("turn_total_traffic_peer_sentb", "Represents total finished sessions peer sent bytes", 0, NULL));
 
+  // Updated every metering interval, unlike turn_traffic_*, which only counts finished sessions.
+  const char *metering_labels[] = {"device", "camera", "dir"};
+  turn_metering_bytes_metric = prom_collector_registry_must_register_metric(
+      prom_counter_new("turn_metering_bytes",
+                       "Metered egress bytes by device and camera (MAC-remote_index, none for device level); dir is "
+                       "to_client or to_peer",
+                       3, metering_labels));
+  const char *metering_excluded_labels[] = {"device"};
+  turn_metering_excluded_bytes_metric = prom_collector_registry_must_register_metric(prom_counter_new(
+      "turn_metering_excluded_bytes", "Bytes relayed to another allocation on this server, not metered as egress", 1,
+      metering_excluded_labels));
+
   // type is the client socket; protocol is tcp/udp/sctp (TLS is tcp, DTLS is udp);
   // family is the client address family (ipv4 or ipv6).
   const char *alloc_labels[] = {"type", "protocol", "family"};
@@ -436,6 +451,21 @@ void prom_set_finished_traffic(const char *realm, const char *user, unsigned lon
       prom_counter_add(turn_total_traffic_sentp, sentp, NULL);
       prom_counter_add(turn_total_traffic_sentb, sentb, NULL);
     }
+  }
+}
+
+void prom_add_metering_bytes(const char *device, const char *camera, const char *dir, uint64_t bytes) {
+  /* Relay threads can flush before start_prometheus_server() has registered the metric. */
+  if (turn_params.prometheus && bytes && turn_metering_bytes_metric) {
+    const char *label[] = {device, camera, dir};
+    prom_counter_add(turn_metering_bytes_metric, (double)bytes, label);
+  }
+}
+
+void prom_add_metering_excluded_bytes(const char *device, uint64_t bytes) {
+  if (turn_params.prometheus && bytes && turn_metering_excluded_bytes_metric) {
+    const char *label[] = {device};
+    prom_counter_add(turn_metering_excluded_bytes_metric, (double)bytes, label);
   }
 }
 
@@ -659,6 +689,18 @@ void prom_set_finished_traffic(const char *realm, const char *user, unsigned lon
   UNUSED_ARG(sentp);
   UNUSED_ARG(sentb);
   UNUSED_ARG(peer);
+}
+
+void prom_add_metering_bytes(const char *device, const char *camera, const char *dir, uint64_t bytes) {
+  UNUSED_ARG(device);
+  UNUSED_ARG(camera);
+  UNUSED_ARG(dir);
+  UNUSED_ARG(bytes);
+}
+
+void prom_add_metering_excluded_bytes(const char *device, uint64_t bytes) {
+  UNUSED_ARG(device);
+  UNUSED_ARG(bytes);
 }
 
 void prom_inc_allocation(SOCKET_TYPE type, int family) {

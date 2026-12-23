@@ -326,6 +326,11 @@ int report_turn_session_info(turn_turnserver *server, ts_ur_super_session *ss, i
 
 turn_time_t get_turn_server_time(turn_turnserver *server);
 
+/* Calls fn for every session; fn must not add or remove sessions. Not thread-safe: use from the
+ * server's own thread, or once its thread has stopped. */
+typedef void (*turn_session_visitor)(ts_ur_super_session *ss, void *arg);
+void turn_server_foreach_session(turn_turnserver *server, turn_session_visitor fn, void *arg);
+
 void turn_cancel_session(turn_turnserver *server, turnsession_id sid);
 
 /* Non-static relay input handler — called by multiplex-peer dispatch */

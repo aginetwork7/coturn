@@ -334,6 +334,11 @@ typedef struct _turn_params_ {
    * server's main --cert / --pkey. */
   char prometheus_cert_file[1025];
   char prometheus_pkey_file[1025];
+  /* Allocation metering output (turn_metering_out.c). */
+  char metering_log_dir[1025];
+  char metering_host[256];
+  int metering_interval;
+  int metering_retention_days;
 
   /////// Users DB ///////////
 

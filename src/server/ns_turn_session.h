@@ -169,6 +169,9 @@ struct _ts_ur_super_session {
    * is created. Teardown reuses them: that socket can already be gone. */
   SOCKET_TYPE prom_alloc_socket_type;
   int prom_alloc_family;
+  /* Egress metering for the allocation; NULL when metering is off or no allocation exists. */
+  struct turn_metering *metering;
+  ioa_timer_handle metering_timer;
 };
 
 ////// Session info for statistics //////

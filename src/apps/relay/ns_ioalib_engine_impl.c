@@ -49,6 +49,7 @@
 
 #include "mainrelay.h"
 #include "prom_server.h"
+#include "turn_metering_out.h"
 
 #if TLS_SUPPORTED
 #include <event2/bufferevent_ssl.h>
@@ -4826,6 +4827,7 @@ void turn_report_allocation_set(void *a, turn_time_t lifetime, int refresh) {
             ss->prom_alloc_family = get_ioa_socket_address_family(ss->client_socket);
             prom_inc_allocation(ss->prom_alloc_socket_type, ss->prom_alloc_family);
             increment_global_allocation_count();
+            turn_metering_session_start(ss, e);
           }
         }
       }
@@ -4837,6 +4839,7 @@ void turn_report_allocation_delete(void *a, SOCKET_TYPE socket_type) {
   if (a) {
     ts_ur_super_session *ss = (ts_ur_super_session *)(((allocation *)a)->owner);
     if (ss) {
+      turn_metering_session_end(ss);
       turn_turnserver *server = (turn_turnserver *)ss->server;
       if (server) {
         ioa_engine_handle e = turn_server_get_engine(server);

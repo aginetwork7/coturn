@@ -107,6 +107,9 @@ extern prom_counter_t *turn_total_traffic_peer_sentb;
 
 extern prom_gauge_t *turn_total_allocations_number;
 
+extern prom_counter_t *turn_metering_bytes_metric;
+extern prom_counter_t *turn_metering_excluded_bytes_metric;
+
 /* Linux UDP recvmmsg/sendmmsg batching. Counters are bumped once per syscall
  * (not per datagram), so average batch size is rate(packets)/rate(calls) and
  * rate(datagrams)/rate(flushes) in PromQL — cheap to expose, cheap to scrape. */
@@ -128,6 +131,11 @@ void start_prometheus_server(void);
 
 void prom_set_finished_traffic(const char *realm, const char *user, unsigned long rsvp, unsigned long rsvb,
                                unsigned long sentp, unsigned long sentb, bool peer);
+
+/* Egress bytes per device and camera, from allocation metering. Zero deltas are ignored. */
+void prom_add_metering_bytes(const char *device, const char *camera, const char *dir, uint64_t bytes);
+/* Bytes relayed between two allocations on this server, left out of the metering. */
+void prom_add_metering_excluded_bytes(const char *device, uint64_t bytes);
 
 void prom_inc_allocation(SOCKET_TYPE type, int family);
 void prom_dec_allocation(SOCKET_TYPE type, int family);

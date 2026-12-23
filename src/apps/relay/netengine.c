@@ -37,6 +37,7 @@
 
 #include "ns_turn_ioalib.h"
 #include "prom_server.h"
+#include "turn_metering_out.h"
 
 //////////// Backward compatibility with OpenSSL 1.0.x //////////////
 #if defined(LIBRESSL_VERSION_NUMBER) && LIBRESSL_VERSION_NUMBER <= 0x3040000fL
@@ -1679,6 +1680,14 @@ void shutdown_server(void) {
   pthread_join(adminserver.thr, NULL);
 
   TURN_LOG_FUNC(TURN_LOG_LEVEL_INFO, "All worker threads joined\n");
+
+  /* Relay threads have stopped, so their sessions can be walked here. Without final rows, a
+   * restart would drop the bytes counted since the last metering interval. */
+  for (size_t i = 0; i < get_real_general_relay_servers_number(); i++) {
+    if (general_relay_servers[i]) {
+      turn_metering_out_shutdown(&(general_relay_servers[i]->server));
+    }
+  }
 }
 
 void init_listener(void) { memset(&turn_params.listener, 0, sizeof(struct listener_server)); }

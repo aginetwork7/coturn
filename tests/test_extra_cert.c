@@ -10,6 +10,8 @@
 
 #include <unity.h>
 
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+
 #include <openssl/pem.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
@@ -392,3 +394,21 @@ int main(void) {
   remove_fixtures();
   return UNITY_END();
 }
+
+#else /* OPENSSL_VERSION_NUMBER < 0x30000000L: the option is compiled out */
+
+void setUp(void) {}
+void tearDown(void) {}
+
+static void test_unsupported(void) {
+  TEST_ASSERT_FALSE(load_extra_certificate(NULL, "TEST", "", "", ""));
+  TEST_ASSERT_FALSE(load_extra_certificate(NULL, "TEST", "cert.pem", "key.pem", ""));
+}
+
+int main(void) {
+  UNITY_BEGIN();
+  RUN_TEST(test_unsupported);
+  return UNITY_END();
+}
+
+#endif /* OPENSSL_VERSION_NUMBER >= 0x30000000L */

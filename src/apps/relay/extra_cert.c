@@ -16,6 +16,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* patches/openssl-1.1.1 still allows building against OpenSSL 1.1.1, which lacks the functions used here. */
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+
 /*
  * OpenSSL keeps one certificate per key type in an SSL_CTX and picks one per
  * handshake from the shared signature algorithms. coturn sets
@@ -192,3 +195,18 @@ cleanup:
   ERR_clear_error();
   return installed;
 }
+
+#else /* OPENSSL_VERSION_NUMBER < 0x30000000L */
+
+bool load_extra_certificate(SSL_CTX *ctx, const char *protocol, const char *cert_file, const char *pkey_file,
+                            const char *password) {
+  (void)ctx;
+  (void)password;
+  if (cert_file[0] || pkey_file[0]) {
+    TURN_LOG_FUNC(TURN_LOG_LEVEL_ERROR,
+                  "%s: extra-cert and extra-pkey need OpenSSL 3.5 or newer; extra certificate ignored\n", protocol);
+  }
+  return false;
+}
+
+#endif /* OPENSSL_VERSION_NUMBER >= 0x30000000L */

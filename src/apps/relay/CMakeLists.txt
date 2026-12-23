@@ -55,6 +55,7 @@ set(HEADER_FILES
     turn_dtls_half_open.h
     userdb.h
     mp_peer_table.h
+    extra_cert.h
     dbdrivers/dbdriver.h
     prom_server.h
     dbdrivers/dbd_redis.h
@@ -74,6 +75,7 @@ set(SOURCE_FILES
     http_server.c
     http_buffer.c
     acme.c
+    extra_cert.c
     userdb.c
     dbdrivers/dbdriver.c
     prom_server.c

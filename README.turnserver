@@ -561,6 +561,28 @@ Options with values:
 
 --pkey-pwd		If the private key file is encrypted, then this password to be used.
 
+--extra-cert		Optional second certificate chain file, PEM format, served next to
+			the classical (RSA/ECDSA) certificate of --cert. Same file search
+			rules applied as for --cert. Only ML-DSA keys (ML-DSA-44, ML-DSA-65,
+			ML-DSA-87) are accepted, which requires OpenSSL 3.5 or newer.
+			Must be set together with --extra-pkey.
+			This option replaces the default OpenSSL signature algorithm list of
+			the TLS/DTLS listeners, also for the --cert certificate, with this
+			fixed one, in order of preference:
+			ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384, ecdsa_secp521r1_sha512,
+			ed25519, ed448, rsa_pss_rsae_sha256/384/512, rsa_pss_pss_sha256/384/512,
+			rsa_pkcs1_sha256/384/512, mldsa87, mldsa65, mldsa44
+			Classical algorithms are preferred, so only clients that offer ML-DSA
+			but nothing usable with --cert get the extra certificate. ML-DSA
+			works in TLS 1.3 only.
+			If the extra certificate cannot be loaded, an error is logged and the
+			--cert certificate is served as if this option was not set.
+			The files are read again on SIGUSR2, like the other certificate files.
+
+--extra-pkey		Private key file for --extra-cert, PEM format. Same file search rules
+			applied as for --cert. If the key is encrypted, the --pkey-pwd
+			password is used for it, too.
+
 --cipher-list		Allowed OpenSSL cipher list for TLS/DTLS connections.
 			Default value is "DEFAULT" for TLS/DTLS versions up to TLSv1.2/DTLSv1.2,
 			and the library default ciphersuites for TLSv1.3.

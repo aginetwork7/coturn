@@ -41,6 +41,7 @@
 #include "ns_turn_msg_defs.h" // for STUN_ATTRIBUTE_NONCE
 #include "ns_turn_ratelimit.h"
 #include "ns_turn_utils.h"
+#include "turn_metering.h"
 
 #include "apputils.h" // for turn_random, base64_decode
 
@@ -460,6 +461,28 @@ static inline relay_endpoint_session *get_relay_session_ss(ts_ur_super_session *
 
 static inline ioa_socket_handle get_relay_socket_ss(ts_ur_super_session *ss, int family) {
   return get_relay_socket(&(ss->alloc), family);
+}
+
+/* A peer at one of this server's relay addresses is another allocation here: the bytes never leave the host. */
+static bool turn_metering_is_local_peer(turn_turnserver *server, ts_ur_super_session *ss, const ioa_addr *peer) {
+  if (server->external_ip_set && addr_eq_no_port(&(server->external_ip), peer)) {
+    return true;
+  }
+  ioa_socket_handle relay_s = get_relay_socket_ss(ss, peer->ss.sa_family);
+  const ioa_addr *relay_addr = relay_s ? get_local_addr_from_ioa_socket(relay_s) : NULL;
+  return relay_addr && addr_eq_no_port(relay_addr, peer);
+}
+
+/* Taken before the send, which may release the buffer holding the payload. */
+static int32_t turn_metering_peer_target(turn_turnserver *server, ts_ur_super_session *ss, const ioa_addr *peer,
+                                         const uint8_t *payload, size_t len) {
+  if (!ss->metering) {
+    return TURN_METERING_TARGET_DEVICE;
+  }
+  if (turn_metering_is_local_peer(server, ss, peer)) {
+    return TURN_METERING_TARGET_EXCLUDED;
+  }
+  return turn_metering_classify(ss->metering, payload, len, get_turn_server_time(server));
 }
 
 static bool is_multiplex_peer_udp_relay(turn_turnserver *server, ioa_socket_handle relay_s) {
@@ -937,6 +960,9 @@ static void delete_ur_map_ss(void *p, SOCKET_TYPE socket_type) {
     IOA_CLOSE_SOCKET(ss->client_socket);
     clear_allocation(get_allocation_ss(ss), socket_type);
     IOA_EVENT_DEL(ss->to_be_allocated_timeout_ev);
+    /* Normally released with the allocation; this covers an allocation that was never reported. */
+    IOA_EVENT_DEL(ss->metering_timer);
+    turn_metering_free(ss->metering);
     free(p);
   }
 }
@@ -1141,6 +1167,27 @@ static bool sweep_session_cb(ur_map_key_type key, ur_map_value_type value, void 
     sweep_allocation_timed_events(server, get_allocation_ss(ss));
   }
   return false; /* keep iterating all sessions */
+}
+
+typedef struct {
+  turn_session_visitor fn;
+  void *arg;
+} turn_session_visit;
+
+static bool turn_server_visit_session_cb(ur_map_key_type key, ur_map_value_type value, void *arg) {
+  UNUSED_ARG(key);
+  const turn_session_visit *visit = (const turn_session_visit *)arg;
+  if (value) {
+    visit->fn((ts_ur_super_session *)value, visit->arg);
+  }
+  return false; /* keep iterating all sessions */
+}
+
+void turn_server_foreach_session(turn_turnserver *server, turn_session_visitor fn, void *arg) {
+  if (server && server->sessions_map && fn) {
+    turn_session_visit visit = {fn, arg};
+    ur_map_foreach_arg(server->sessions_map, turn_server_visit_session_cb, &visit);
+  }
 }
 
 static void turn_server_sweep_timed_events(turn_turnserver *server) {
@@ -2229,6 +2276,7 @@ static void tcp_deliver_delayed_buffer(unsent_buffer *ub, ioa_socket_handle s, t
       } else {
         ++(ss->sent_packets);
         ss->sent_bytes += bytes;
+        turn_metering_add(ss->metering, TURN_METERING_TARGET_DEVICE, TURN_METERING_TO_CLIENT, (uint64_t)bytes);
         turn_report_session_usage(ss, 0);
       }
       pop_unsent_buffer(ub);
@@ -2274,6 +2322,7 @@ static void tcp_peer_input_handler(ioa_socket_handle s, int event_type, ioa_net_
   } else if (ss) {
     ++(ss->sent_packets);
     ss->sent_bytes += bytes;
+    turn_metering_add(ss->metering, TURN_METERING_TARGET_DEVICE, TURN_METERING_TO_CLIENT, (uint64_t)bytes);
   }
 
   if (ss) {
@@ -2323,6 +2372,7 @@ static void tcp_client_input_handler_rfc6062data(ioa_socket_handle s, int event_
   if (!skip && ss) {
     ++(ss->peer_sent_packets);
     ss->peer_sent_bytes += bytes;
+    turn_metering_add(ss->metering, TURN_METERING_TARGET_DEVICE, TURN_METERING_TO_PEER, (uint64_t)bytes);
   }
 
   if (ss) {
@@ -3368,11 +3418,14 @@ static int handle_turn_send(turn_turnserver *server, ts_ur_super_session *ss, in
           ioa_network_buffer_set_size(nbh, len);
         }
         ioa_network_buffer_header_init(nbh);
+        const int32_t metering_target =
+            turn_metering_peer_target(server, ss, &peer_addr, ioa_network_buffer_data(nbh), (size_t)len);
         int skip = 0;
         send_data_from_ioa_socket_nbh(relay_s, &peer_addr, nbh, in_buffer->recv_ttl - 1, in_buffer->recv_tos, &skip);
         if (!skip) {
           ++(ss->peer_sent_packets);
           ss->peer_sent_bytes += len;
+          turn_metering_add(ss->metering, metering_target, TURN_METERING_TO_PEER, (uint64_t)len);
           turn_report_session_usage(ss, 0);
         }
         in_buffer->nbh = NULL;
@@ -4651,6 +4704,10 @@ static int write_to_peerchannel(ts_ur_super_session *ss, uint16_t chnum, ioa_net
 
       ioa_network_buffer_header_init(nbh);
 
+      const size_t payload_size = in_size - STUN_CHANNEL_HEADER_LENGTH;
+      const int32_t metering_target = turn_metering_peer_target((turn_turnserver *)ss->server, ss, &(chn->peer_addr),
+                                                                ioa_network_buffer_data(nbh), payload_size);
+
       int skip = 0;
       rc = send_data_from_ioa_socket_nbh(relay_s, &(chn->peer_addr), nbh, in_buffer->recv_ttl - 1, in_buffer->recv_tos,
                                          &skip);
@@ -4658,6 +4715,7 @@ static int write_to_peerchannel(ts_ur_super_session *ss, uint16_t chnum, ioa_net
       if (!skip && rc > -1) {
         ++(ss->peer_sent_packets);
         ss->peer_sent_bytes += (uint32_t)in_size;
+        turn_metering_add(ss->metering, metering_target, TURN_METERING_TO_PEER, (uint64_t)payload_size);
         turn_report_session_usage(ss, 0);
       }
 
@@ -4728,6 +4786,8 @@ int shutdown_client_connection(turn_turnserver *server, ts_ur_super_session *ss,
    * charge now (a first-stage mobility close returned above without releasing). */
   dec_quota(ss);
   dec_bps(ss);
+
+  turn_metering_set_reason(ss->metering, reason);
 
   /* RFC 8016 mobility handoff: this session is being freed. If it is part of a
    * transition, unlink its peer so a surviving allocation session doesn't wait
@@ -4876,12 +4936,19 @@ static int write_client_connection(turn_turnserver *server, ts_ur_super_session 
     /* send_data_from_ioa_socket_nbh() may release nbh, so take its size first. */
     const uint32_t bytes = (uint32_t)ioa_network_buffer_get_size(nbh);
 
+    int32_t metering_target = TURN_METERING_TARGET_DEVICE;
+    if (ss->metering) {
+      metering_target = ss->metering->tx_target;
+      ss->metering->tx_target = TURN_METERING_TARGET_DEVICE;
+    }
+
     int skip = 0;
     const int ret = send_data_from_ioa_socket_nbh(ss->client_socket, NULL, nbh, ttl, tos, &skip);
 
     if (!skip && ret > -1) {
       ++(ss->sent_packets);
       ss->sent_bytes += bytes;
+      turn_metering_add(ss->metering, metering_target, TURN_METERING_TO_CLIENT, (uint64_t)bytes);
       turn_report_session_usage(ss, 0);
     }
 
@@ -5561,6 +5628,12 @@ static void peer_input_handler(ioa_socket_handle s, int event_type, ioa_net_data
     chnum = get_turn_channel_number(tinfo, &(in_buffer->src_addr));
   } else if (!(server->server_relay)) {
     return;
+  }
+
+  if (ss->metering) {
+    /* The raw payload is classified here, before the channel or DATA framing is added around it. */
+    ss->metering->tx_target = turn_metering_classify(ss->metering, ioa_network_buffer_data(in_buffer->nbh),
+                                                     (size_t)ilen, get_turn_server_time(server));
   }
 
   if (chnum) {

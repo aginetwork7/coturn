@@ -358,6 +358,21 @@ Flags:
 
 --prometheus-path	<path>		Prometheus serve path (Default: /metrics).
 
+--metering-log-dir	<dir>		Write per-allocation egress metering to
+			<dir>/metering-YYYYMMDD.log (UTC day, one JSON object per line).
+			RTP packets carrying a two-CSRC camera mark attribute their SSRC
+			to that camera; other bytes count at device level. Bytes relayed
+			to another allocation on this server are not counted. With
+			--prometheus the same counts are exported as turn_metering_bytes.
+			Disabled by default.
+
+--metering-interval	<sec>		Metering output interval (Default: 10).
+
+--metering-retention-days	<days>	Days of metering logs to keep (Default: 7).
+
+--metering-host		<name>		Host name written to metering lines
+			(Default: the system host name).
+
 --version		Print version and exit.
 
 -h			Help.

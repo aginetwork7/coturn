@@ -39,6 +39,7 @@
 
 #include "ns_turn_ratelimit.h"
 #include "prom_server.h"
+#include "turn_metering_out.h"
 #include <assert.h>
 #include <limits.h>
 
@@ -224,6 +225,10 @@ turn_params_t turn_params = {
     false, /* prometheus TLS (HTTPS) disabled by default */
     "",    /* prometheus cert file (defaults to --cert) */
     "",    /* prometheus key file (defaults to --pkey) */
+    "",    /* metering log dir: no metering log by default */
+    "",    /* metering host (defaults to the host name) */
+    TURN_METERING_DEFAULT_INTERVAL,
+    TURN_METERING_DEFAULT_RETENTION_DAYS,
 
     ///////////// Users DB //////////////
     {(TURN_USERDB_TYPE)0, {"\0", "\0"}, {0, NULL, {NULL, 0}}},
@@ -1193,6 +1198,13 @@ static char Usage[] =
     " --prometheus-key		<file>		PEM private key for the HTTPS metrics endpoint "
     "(Default: the server's --pkey).\n"
 #endif
+    " --metering-log-dir		<dir>		Write per-allocation egress metering, attributed to cameras\n"
+    "						by an RTP CSRC mark, to <dir>/metering-YYYYMMDD.log\n"
+    "						(UTC day, one JSON object per line). Disabled by default.\n"
+    "						--prometheus exports the same counts as turn_metering_bytes.\n"
+    " --metering-interval		<sec>		Metering output interval in seconds (Default: 10).\n"
+    " --metering-retention-days	<days>		Days of metering logs to keep (Default: 7).\n"
+    " --metering-host		<name>		Host name written to metering lines (Default: the system host name).\n"
     " --use-auth-secret				TURN REST API flag.\n"
     "						Flag that sets a special authorization option that is based upon "
     "authentication secret\n"
@@ -1604,6 +1616,10 @@ enum EXTRA_OPTS {
   PROMETHEUS_TLS_OPT,
   PROMETHEUS_CERT_OPT,
   PROMETHEUS_KEY_OPT,
+  METERING_LOG_DIR_OPT,
+  METERING_INTERVAL_OPT,
+  METERING_RETENTION_DAYS_OPT,
+  METERING_HOST_OPT,
   AUTH_SECRET_OPT,
   NO_AUTH_PINGS_OPT,
   NO_DYNAMIC_IP_LIST_OPT,
@@ -1753,6 +1769,10 @@ static const struct myoption long_options[] = {
     {"prometheus-tls", optional_argument, NULL, PROMETHEUS_TLS_OPT},
     {"prometheus-cert", required_argument, NULL, PROMETHEUS_CERT_OPT},
     {"prometheus-key", required_argument, NULL, PROMETHEUS_KEY_OPT},
+    {"metering-log-dir", required_argument, NULL, METERING_LOG_DIR_OPT},
+    {"metering-interval", required_argument, NULL, METERING_INTERVAL_OPT},
+    {"metering-retention-days", required_argument, NULL, METERING_RETENTION_DAYS_OPT},
+    {"metering-host", required_argument, NULL, METERING_HOST_OPT},
 #endif
     {"use-auth-secret", optional_argument, NULL, AUTH_SECRET_OPT},
     {"static-auth-secret", required_argument, NULL, STATIC_AUTH_SECRET_VAL_OPT},
@@ -2550,6 +2570,30 @@ static void set_option(int c, char *value) {
     break;
   case PROMETHEUS_KEY_OPT:
     STRCPY(turn_params.prometheus_pkey_file, value);
+    break;
+  case METERING_LOG_DIR_OPT:
+    STRCPY(turn_params.metering_log_dir, value);
+    break;
+  case METERING_INTERVAL_OPT: {
+    const int interval = atoi(value);
+    if (interval < 1 || interval > 3600) {
+      TURN_LOG_FUNC(TURN_LOG_LEVEL_WARNING, "--metering-interval must be 1-3600, keeping %d\n",
+                    turn_params.metering_interval);
+    } else {
+      turn_params.metering_interval = interval;
+    }
+  } break;
+  case METERING_RETENTION_DAYS_OPT: {
+    const int days = atoi(value);
+    if (days < 1 || days > 366) {
+      TURN_LOG_FUNC(TURN_LOG_LEVEL_WARNING, "--metering-retention-days must be 1-366, keeping %d\n",
+                    turn_params.metering_retention_days);
+    } else {
+      turn_params.metering_retention_days = days;
+    }
+  } break;
+  case METERING_HOST_OPT:
+    STRCPY(turn_params.metering_host, value);
     break;
   case AUTH_SECRET_OPT:
     turn_params.use_auth_secret_with_timestamp = 1;
@@ -3961,6 +4005,7 @@ int main(int argc, char **argv) {
     }
   }
 
+  turn_metering_out_init();
   setup_server();
 
 #if defined(WINDOWS)

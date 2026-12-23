@@ -53,6 +53,7 @@ set(HEADER_FILES
     ns_sm.h
     turn_ports.h
     turn_dtls_half_open.h
+    turn_metering_out.h
     userdb.h
     mp_peer_table.h
     dbdrivers/dbdriver.h
@@ -69,6 +70,7 @@ set(SOURCE_FILES
     dtls_listener.c
     ns_ioalib_engine_impl.c
     turn_dtls_half_open.c
+    turn_metering_out.c
     mp_peer_table.c
     turn_ports.c
     http_server.c

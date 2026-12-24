@@ -1,5 +1,5 @@
 /*
- * Unit tests for load_extra_certificate() (--extra-cert / --extra-pkey).
+ * Unit tests for extra_cert.c (--extra-cert / --extra-pkey / --extra-cert-alpn).
  *
  * Keys and certificates are generated in-process and written to a temporary
  * directory. What a context serves, and with which signature algorithms, is
@@ -184,14 +184,18 @@ void tearDown(void) {
 
 /////////////// probes ///////////////
 
-/* Handshake with a client that offers only sigalgs. *chain_len gets the number of certificates received. */
-static served handshake(const char *sigalgs, int max_version, int *chain_len) {
+/* Handshake with a client that offers only sigalgs and, unless alpn is NULL, that ALPN list (wire format).
+ * *chain_len gets the number of certificates received. */
+static served handshake_alpn(const char *sigalgs, int max_version, const char *alpn, int *chain_len) {
   SSL_CTX *client_ctx = SSL_CTX_new(TLS_client_method());
   TEST_ASSERT_NOT_NULL(client_ctx);
   SSL_CTX_set_security_level(client_ctx, 0);
   SSL_CTX_set_verify(client_ctx, SSL_VERIFY_NONE, NULL);
   SSL_CTX_set_max_proto_version(client_ctx, max_version);
   TEST_ASSERT_EQUAL_INT(1, SSL_CTX_set1_sigalgs_list(client_ctx, sigalgs));
+  if (alpn) {
+    TEST_ASSERT_EQUAL_INT(0, SSL_CTX_set_alpn_protos(client_ctx, (const unsigned char *)alpn, (unsigned)strlen(alpn)));
+  }
 
   SSL *client = SSL_new(client_ctx);
   SSL *server = SSL_new(ctx);
@@ -226,6 +230,10 @@ static served handshake(const char *sigalgs, int max_version, int *chain_len) {
   SSL_CTX_free(client_ctx);
   ERR_clear_error();
   return result;
+}
+
+static served handshake(const char *sigalgs, int max_version, int *chain_len) {
+  return handshake_alpn(sigalgs, max_version, NULL, chain_len);
 }
 
 static int count_certs(void) {
@@ -371,6 +379,48 @@ static void test_dtls_ctx(void) {
   TEST_ASSERT_EQUAL_INT(2, count_certs());
 }
 
+#define ALL_SIGALGS ML_DSA_SIGALGS ":" CLASSICAL_SIGALGS
+
+static void test_alpn_marker(void) {
+  REQUIRE_ML_DSA();
+  assert_installed(path_extra_key, "");
+  TEST_ASSERT_TRUE(serve_extra_certificate_by_alpn(ctx, "TEST", "test-pq"));
+
+  /* marked: the extra certificate wherever the marker is in the list, and never the primary one */
+  TEST_ASSERT_EQUAL_INT(SERVED_EXTRA, handshake_alpn(ALL_SIGALGS, TLS1_3_VERSION, "\x07test-pq\x09stun.turn", NULL));
+  TEST_ASSERT_EQUAL_INT(SERVED_EXTRA, handshake_alpn(ALL_SIGALGS, TLS1_3_VERSION, "\x09stun.turn\x07test-pq", NULL));
+  TEST_ASSERT_EQUAL_INT(SERVED_EXTRA, handshake_alpn(ALL_SIGALGS, TLS1_3_VERSION, "\x07test-pq", NULL));
+  TEST_ASSERT_EQUAL_INT(SERVED_NONE, handshake_alpn(CLASSICAL_SIGALGS, TLS1_3_VERSION, "\x07test-pq", NULL));
+  TEST_ASSERT_EQUAL_INT(SERVED_NONE, handshake_alpn(ALL_SIGALGS, TLS1_2_VERSION, "\x07test-pq", NULL));
+
+  /* not marked: as without the option, also after marked connections */
+  TEST_ASSERT_EQUAL_INT(SERVED_PRIMARY, handshake(ALL_SIGALGS, TLS1_3_VERSION, NULL));
+  TEST_ASSERT_EQUAL_INT(SERVED_PRIMARY, handshake(CLASSICAL_SIGALGS, TLS1_2_VERSION, NULL));
+  TEST_ASSERT_EQUAL_INT(SERVED_EXTRA, handshake(ML_DSA_SIGALGS, TLS1_3_VERSION, NULL));
+  const char *const others[] = {"\x09stun.turn", "\x06test-p", "\x08test-pq2", "\x07TEST-PQ", "\x08xtest-pq"};
+  for (size_t i = 0; i < sizeof(others) / sizeof(others[0]); i++) {
+    TEST_ASSERT_EQUAL_INT_MESSAGE(SERVED_PRIMARY, handshake_alpn(ALL_SIGALGS, TLS1_3_VERSION, others[i], NULL),
+                                  others[i]);
+  }
+}
+
+static void test_alpn_name_length(void) {
+  REQUIRE_ML_DSA();
+  char name[257];
+  char wire[257];
+  memset(name, 'a', 256);
+  name[256] = 0;
+  assert_installed(path_extra_key, "");
+  TEST_ASSERT_FALSE(serve_extra_certificate_by_alpn(ctx, "TEST", ""));
+  TEST_ASSERT_FALSE(serve_extra_certificate_by_alpn(ctx, "TEST", name));
+
+  name[255] = 0;
+  snprintf(wire, sizeof(wire), "\xff%s", name);
+  TEST_ASSERT_EQUAL_INT(SERVED_PRIMARY, handshake_alpn(ALL_SIGALGS, TLS1_3_VERSION, wire, NULL));
+  TEST_ASSERT_TRUE(serve_extra_certificate_by_alpn(ctx, "TEST", name));
+  TEST_ASSERT_EQUAL_INT(SERVED_EXTRA, handshake_alpn(ALL_SIGALGS, TLS1_3_VERSION, wire, NULL));
+}
+
 int main(void) {
   EVP_PKEY_CTX *probe = EVP_PKEY_CTX_new_from_name(NULL, "ML-DSA-65", NULL);
   have_ml_dsa = probe != NULL;
@@ -391,6 +441,8 @@ int main(void) {
   RUN_TEST(test_refused_by_security_level);
   RUN_TEST(test_ml_dsa_primary);
   RUN_TEST(test_dtls_ctx);
+  RUN_TEST(test_alpn_marker);
+  RUN_TEST(test_alpn_name_length);
   remove_fixtures();
   return UNITY_END();
 }
@@ -403,6 +455,7 @@ void tearDown(void) {}
 static void test_unsupported(void) {
   TEST_ASSERT_FALSE(load_extra_certificate(NULL, "TEST", "", "", ""));
   TEST_ASSERT_FALSE(load_extra_certificate(NULL, "TEST", "cert.pem", "key.pem", ""));
+  TEST_ASSERT_FALSE(serve_extra_certificate_by_alpn(NULL, "TEST", "test-pq"));
 }
 
 int main(void) {

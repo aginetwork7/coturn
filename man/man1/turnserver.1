@@ -1018,6 +1018,18 @@ applied as for \fB\-\-cert\fP. If the key is encrypted, the \fB\-\-pkey\-pwd\fP
 password is used for it, too.
 .TP
 .B
+\fB\-\-extra\-cert\-alpn\fP
+Optional ALPN protocol name (1 to 255 characters) that marks TLS
+clients which must get the \fB\-\-extra\-cert\fP certificate only. A client
+that offers this name anywhere in its ALPN list gets no fallback to
+\fB\-\-cert\fP: without ML\-DSA or TLS 1.3 its handshake fails.
+The name is a marker and is never negotiated, so the client must
+also offer a real protocol such as stun.turn. Choose a name that no
+other client sends. Other clients are not affected.
+The option is ignored, with an error in the log, if the extra
+certificate is not loaded. It has no effect on DTLS.
+.TP
+.B
 \fB\-\-cipher\-list\fP
 Allowed OpenSSL cipher list for TLS/DTLS connections.
 Default value is "DEFAULT" for TLS/DTLS versions up to TLSv1.2/DTLSv1.2,

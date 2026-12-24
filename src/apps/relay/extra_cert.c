@@ -15,6 +15,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 /* patches/openssl-1.1.1 still allows building against OpenSSL 1.1.1, which lacks the functions used here. */
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L
@@ -31,6 +32,11 @@
   "ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:ed25519:ed448:"                                \
   "rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:rsa_pss_pss_sha256:rsa_pss_pss_sha384:"                 \
   "rsa_pss_pss_sha512:rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512:mldsa87:mldsa65:mldsa44"
+
+#define EXTRA_CERT_ONLY_SIGALGS "mldsa87:mldsa65:mldsa44"
+
+/* Longest ALPN protocol name (RFC 7301: the length is one byte). */
+#define MAX_ALPN_NAME_LENGTH 255
 
 /* Log why the extra certificate is not used, with OpenSSL's reason, and leave the error queue empty. */
 static void log_ignored(const char *protocol, const char *problem, const char *file) {
@@ -196,6 +202,48 @@ cleanup:
   return installed;
 }
 
+/* Whether the body of a ClientHello ALPN extension lists name. OpenSSL has not validated the extension yet. */
+static bool alpn_offered(const unsigned char *ext, size_t ext_len, const char *name) {
+  const size_t name_len = strlen(name);
+  size_t pos = 2; /* skip the length of the list */
+  while (pos < ext_len) {
+    const size_t len = ext[pos++];
+    if (len > ext_len - pos) {
+      return false;
+    }
+    if (len == name_len && memcmp(ext + pos, name, len) == 0) {
+      return true;
+    }
+    pos += len;
+  }
+  return false;
+}
+
+/* Runs before the certificate is chosen, which the ALPN selection callback does not guarantee. */
+static int client_hello_cb(SSL *ssl, int *alert, void *arg) {
+  const unsigned char *ext = NULL;
+  size_t ext_len = 0;
+  if (SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_application_layer_protocol_negotiation, &ext, &ext_len) == 1 &&
+      alpn_offered(ext, ext_len, (const char *)arg) && SSL_set1_sigalgs_list(ssl, EXTRA_CERT_ONLY_SIGALGS) != 1) {
+    *alert = SSL_AD_INTERNAL_ERROR;
+    return SSL_CLIENT_HELLO_ERROR;
+  }
+  return SSL_CLIENT_HELLO_SUCCESS;
+}
+
+bool serve_extra_certificate_by_alpn(SSL_CTX *ctx, const char *protocol, const char *alpn) {
+  const size_t len = strlen(alpn);
+  if (len == 0 || len > MAX_ALPN_NAME_LENGTH) {
+    TURN_LOG_FUNC(TURN_LOG_LEVEL_ERROR, "%s: extra-cert-alpn must have 1 to %d characters; option ignored\n", protocol,
+                  MAX_ALPN_NAME_LENGTH);
+    return false;
+  }
+  SSL_CTX_set_client_hello_cb(ctx, client_hello_cb, (void *)(uintptr_t)alpn);
+  TURN_LOG_FUNC(TURN_LOG_LEVEL_INFO, "%s: clients that offer ALPN protocol \"%s\" get only the extra certificate\n",
+                protocol, alpn);
+  return true;
+}
+
 #else /* OPENSSL_VERSION_NUMBER < 0x30000000L */
 
 bool load_extra_certificate(SSL_CTX *ctx, const char *protocol, const char *cert_file, const char *pkey_file,
@@ -206,6 +254,13 @@ bool load_extra_certificate(SSL_CTX *ctx, const char *protocol, const char *cert
     TURN_LOG_FUNC(TURN_LOG_LEVEL_ERROR,
                   "%s: extra-cert and extra-pkey need OpenSSL 3.5 or newer; extra certificate ignored\n", protocol);
   }
+  return false;
+}
+
+bool serve_extra_certificate_by_alpn(SSL_CTX *ctx, const char *protocol, const char *alpn) {
+  (void)ctx;
+  (void)protocol;
+  (void)alpn;
   return false;
 }
 

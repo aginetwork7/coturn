@@ -36,6 +36,17 @@ extern "C" {
 bool load_extra_certificate(SSL_CTX *ctx, const char *protocol, const char *cert_file, const char *pkey_file,
                             const char *password);
 
+/*
+ * Serve only the extra certificate to clients whose ALPN list contains the protocol name alpn. ctx must hold an extra
+ * certificate, and alpn must stay valid and unchanged as long as ctx is in use.
+ *
+ * Such a client gets no fallback: without ML-DSA or TLS 1.3 its handshake fails. The name is only a marker, it is not
+ * negotiated here. Other clients are not affected.
+ *
+ * Returns false, after logging the reason, if alpn is not a valid protocol name (1 to 255 bytes).
+ */
+bool serve_extra_certificate_by_alpn(SSL_CTX *ctx, const char *protocol, const char *alpn);
+
 #ifdef __cplusplus
 }
 #endif

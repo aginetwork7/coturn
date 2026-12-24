@@ -36,6 +36,7 @@
 #include <errno.h>
 
 #include "dbdrivers/dbdriver.h"
+#include "extra_cert.h"
 
 #include "ns_turn_ratelimit.h"
 #include "prom_server.h"
@@ -269,6 +270,13 @@ turn_params_t turn_params = {
 
     false /* oauth_legacy_mac_key */
 };
+
+/* Optional second certificate chain and key (--extra-cert / --extra-pkey). */
+static char extra_cert_file[1025] = "";
+static char extra_pkey_file[1025] = "";
+/* ALPN marker of clients that get only the extra certificate (--extra-cert-alpn). One byte longer than the longest
+ * valid name, so that a longer value is detected instead of silently cut. */
+static char extra_cert_alpn[257] = "";
 
 //////////////// OpenSSL Init //////////////////////
 
@@ -1232,6 +1240,20 @@ static char Usage[] =
     "						then this parameter is not needed.\n"
     " --pkey-pwd		<password>		If the private key file is encrypted, then this password to be "
     "used.\n"
+    " --extra-cert		<filename>		Optional second certificate chain file, PEM format, with\n"
+    "						an ML-DSA key (ML-DSA-44, -65 or -87; others are ignored),\n"
+    "						served next to the classical (RSA/ECDSA) --cert. Same file search\n"
+    "						rules. Must be set together with --extra-pkey. It replaces the\n"
+    "						OpenSSL signature algorithm list, also for --cert, with a fixed one\n"
+    "						that prefers classical algorithms, so only clients that offer\n"
+    "						ML-DSA but nothing usable with --cert get this certificate.\n"
+    "						If it cannot be loaded, an error is logged and only --cert is used.\n"
+    " --extra-pkey		<filename>		Private key file for --extra-cert, PEM format. If encrypted,\n"
+    "						--pkey-pwd is used for it too; there is no separate password.\n"
+    " --extra-cert-alpn	<name>			Optional ALPN protocol name that marks TLS clients which must\n"
+    "						get the --extra-cert certificate only, without fallback to --cert.\n"
+    "						Such clients must offer it in addition to e.g. stun.turn.\n"
+    "						Has no effect if --extra-cert is not loaded, and on DTLS.\n"
     " --cipher-list		<cipher-string>		Allowed OpenSSL cipher list for TLS/DTLS connections.\n"
     "						Default value is \"DEFAULT\" for TLS/DTLS versions up to "
     "TLSv1.2/DTLSv1.2,\n"
@@ -1589,6 +1611,9 @@ enum EXTRA_OPTS {
   RPK_ENABLED_OPT,
   PKEY_FILE_OPT,
   PKEY_PWD_OPT,
+  EXTRA_CERT_FILE_OPT,
+  EXTRA_PKEY_FILE_OPT,
+  EXTRA_CERT_ALPN_OPT,
   MIN_PORT_OPT,
   MAX_PORT_OPT,
   SOCK_BUF_SIZE_OPT,
@@ -1790,6 +1815,9 @@ static const struct myoption long_options[] = {
     {"raw-public-keys", optional_argument, NULL, RPK_ENABLED_OPT},
     {"pkey", required_argument, NULL, PKEY_FILE_OPT},
     {"pkey-pwd", required_argument, NULL, PKEY_PWD_OPT},
+    {"extra-cert", required_argument, NULL, EXTRA_CERT_FILE_OPT},
+    {"extra-pkey", required_argument, NULL, EXTRA_PKEY_FILE_OPT},
+    {"extra-cert-alpn", required_argument, NULL, EXTRA_CERT_ALPN_OPT},
     {"log-file", required_argument, NULL, 'l'},
     {"no-stdout-log", optional_argument, NULL, NO_STDOUT_LOG_OPT},
     {"syslog", optional_argument, NULL, SYSLOG_OPT},
@@ -2645,6 +2673,15 @@ static void set_option(int c, char *value) {
     break;
   case PKEY_PWD_OPT:
     STRCPY(turn_params.tls_password, value);
+    break;
+  case EXTRA_CERT_FILE_OPT:
+    STRCPY(extra_cert_file, value);
+    break;
+  case EXTRA_PKEY_FILE_OPT:
+    STRCPY(extra_pkey_file, value);
+    break;
+  case EXTRA_CERT_ALPN_OPT:
+    STRCPY(extra_cert_alpn, value);
     break;
   case ALTERNATE_SERVER_OPT:
     add_alternate_server(value);
@@ -4048,6 +4085,12 @@ static void adjust_key_file_names(void) {
   }
   adjust_key_file_name(turn_params.cert_file, "certificate", 1);
   adjust_key_file_name(turn_params.pkey_file, "private key", 1);
+  if (extra_cert_file[0]) {
+    adjust_key_file_name(extra_cert_file, "extra certificate", 0);
+  }
+  if (extra_pkey_file[0]) {
+    adjust_key_file_name(extra_pkey_file, "extra private key", 0);
+  }
   if (turn_params.dh_file[0]) {
     adjust_key_file_name(turn_params.dh_file, "DH key", 0);
   }
@@ -4431,6 +4474,20 @@ static void set_ctx(SSL_CTX **out, const char *protocol, const SSL_METHOD *metho
 #endif
 
     SSL_CTX_set_options(ctx, op);
+  }
+
+  /* The result does not affect err: on a reload, a broken extra certificate must not keep a renewed primary one from
+   * being adopted. */
+  const bool extra_loaded =
+      load_extra_certificate(ctx, protocol, extra_cert_file, extra_pkey_file, turn_params.tls_password);
+
+  /* Not for DTLS: it has no ML-DSA before version 1.3, so marked clients could not connect at all. */
+  if (extra_cert_alpn[0] && method == TLS_server_method()) {
+    if (extra_loaded) {
+      serve_extra_certificate_by_alpn(ctx, protocol, extra_cert_alpn);
+    } else {
+      TURN_LOG_FUNC(TURN_LOG_LEVEL_ERROR, "%s: extra-cert-alpn ignored: no extra certificate is loaded\n", protocol);
+    }
   }
 
   if (*out == NULL) {

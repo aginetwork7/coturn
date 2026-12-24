@@ -24,6 +24,8 @@ coturn_add_test(test_stateless_nonce)
 coturn_add_test(test_base64)
 coturn_add_test(test_http_server ../src/apps/relay/http_buffer.c)
 coturn_add_test(test_acme ../src/apps/relay/acme.c)
+# ML-DSA certificate loader (--extra-cert). OpenSSL comes in through turnclient.
+coturn_add_test(test_extra_cert ../src/apps/relay/extra_cert.c)
 coturn_add_test(test_redis_conninfo ../src/apps/relay/dbdrivers/dbd_redis_conninfo.c)
 coturn_add_test(test_log_min_level)
 coturn_add_test(test_ratelimit ../src/server/ns_turn_ratelimit.c)
